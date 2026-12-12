@@ -1,0 +1,11 @@
+# Betriebsdaten des Nutzers (Aufzeichnungen)
+aufzeichnungen/
+*.jsonl
+
+# lokale Konfiguration mit echten Adressen/Passwoertern
+.env
+
+# Sicherungskopien und Python-Cache
+*.bak_*
+__pycache__/
+*.pyc

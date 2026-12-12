@@ -1,0 +1,36 @@
+name: kessel
+
+services:
+  # Rekorder: zeichnet alle Kesselvariablen auf (nur lesen) -> ./aufzeichnungen/kessel_JJJJ-MM-TT.jsonl
+  kessel-recorder:
+    build: .
+    image: kessel-bridge:latest
+    container_name: kessel-recorder
+    restart: unless-stopped
+    command: ["python", "-u", "kessel_recorder.py"]
+    ports:
+      - "8090:8090"        # Live-Webseite http://<NAS>:8090/
+    volumes:
+      - ./aufzeichnungen:/data
+    environment:
+      KESSEL_HOST: ${KESSEL_HOST:?KESSEL_HOST in .env setzen (IP/Hostname des Kessels)}
+      INTERVAL_SEC: "10"
+      TZ: Europe/Berlin
+
+  # Bridge (MQTT/HA + HTTP fuer Loxone) - erst spaeter aktivieren:  docker compose --profile bridge up -d
+  kessel-bridge:
+    build: .
+    image: kessel-bridge:latest
+    container_name: kessel-bridge
+    profiles: ["bridge"]
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      KESSEL_HOST: ${KESSEL_HOST:?KESSEL_HOST in .env setzen (IP/Hostname des Kessels)}
+      POLL_SEC: "30"
+      MQTT_HOST: ${MQTT_HOST:-}          # IP des MQTT-Brokers; leer = nur HTTP
+      MQTT_PORT: ${MQTT_PORT:-1883}
+      MQTT_USER: ${MQTT_USER:-}
+      MQTT_PASS: ${MQTT_PASS:-}
+      TZ: Europe/Berlin
