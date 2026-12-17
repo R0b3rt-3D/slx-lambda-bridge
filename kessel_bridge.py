@@ -42,7 +42,7 @@ TEXT = {
     'B_STOPPING': 'Stopp', 'B_ERROR': 'Fehler', 'B_EXTERNALS': 'Extern',
 }
 TEMPS = [('kessel_temp', 'Kesseltemperatur'), ('abgas_temp', 'Abgastemperatur'), ('puffer_oben', 'Puffer oben'),
-         ('puffer_mitte', 'Puffer Mitte'), ('ruecklauf_temp', 'Ruecklauftemperatur'),
+         ('puffer_mitte', 'Puffer unten'), ('ruecklauf_temp', 'Ruecklauftemperatur'),
          ('kessel_temp_soll', 'Kessel Solltemperatur'), ('abgas_temp_soll', 'Abgas Solltemperatur')]
 PROZENT = [('rest_o2', 'Restsauerstoff'), ('o2_soll', 'Restsauerstoff Soll'), ('saugzug', 'Saugzug'),
            ('primaerluft', 'Primaerluftklappe'), ('sekundaerluft', 'Sekundaerluftklappe')]

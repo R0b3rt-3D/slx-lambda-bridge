@@ -43,7 +43,7 @@ CMD_GETDATA = 0x42
 ALLOWED = {CMD_LOGIN, CMD_GETPROTOCOLVERSION, CMD_GETVARADR, CMD_GETDATA}
 
 # Fuehlerzuordnung laut Verdrahtungstabelle M00359/M00362 (09.04) - am Geraet pruefen
-TF_NAMES = {1: "Kesseltemperatur", 2: "Abgastemperatur", 3: "Puffer oben", 4: "Puffer Mitte", 9: "Ruecklauf"}
+TF_NAMES = {1: "Kesseltemperatur", 2: "Abgastemperatur", 3: "Puffer oben", 4: "Puffer unten", 9: "Ruecklauf"}
 
 # Bekannte Datenpunkte (Objekt, Server-Offset, Beschreibung) - aus Klassentabellen 09.04, am Geraet verifizieren
 CATALOG = [
@@ -340,6 +340,19 @@ class Kessel:
                 out[key] = v
         out['ausbrennen'] = out.get('holz_zustand') == 'WOOD_BURNOUT'
         out['reinigung_aktiv'] = out.get('reinigung_modus_nr', out.get('reinigung_modus')) == 7
+        # Kennzahlen (grobe Schaetzung aus 2 Kessel-Fuehlern; Vorgaben Nutzer 2026-12-13,
+        # Referenz 28 C, voll 75 C, Abgas-Soll-Band 140..150). Genau spaeter ueber 5 Loxone-Fuehler.
+        V_REF, V_FULL, LITER, C_W, A_MIN, A_MAX = 28.0, 75.0, 3000, 1.163, 140.0, 150.0
+        asoll, hz = out.get('abgas_temp_soll'), out.get('holz_zustand_nr')
+        if asoll is not None:
+            p = max(0.0, min(100.0, (asoll - A_MIN) / (A_MAX - A_MIN) * 100))
+            out['leistung_prozent'] = round(p) if (isinstance(hz, int) and hz in (1, 2, 3, 4, 5)) else 0
+        oben, unten = out.get('puffer_oben'), out.get('puffer_mitte')
+        if oben is not None and unten is not None:
+            sp = V_FULL - V_REF
+            lad = (max(0.0, min(1.0, (oben - V_REF) / sp)) + max(0.0, min(1.0, (unten - V_REF) / sp))) / 2
+            out['puffer_ladung_prozent'] = round(lad * 100)
+            out['puffer_energie_kwh'] = round(lad * LITER * C_W * sp / 1000)
         return out
 
 

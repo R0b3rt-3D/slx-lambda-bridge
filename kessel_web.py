@@ -7,8 +7,137 @@ kessel_web.py - Mikro-Webseite fuer den Rekorder (nur Anzeige, schreibt nie zum 
   /api/verlauf  Verlauf der Diagrammwerte (seit Tagesbeginn bzw. Start)
   /api/alle     alle Variablen: Wert, Enum-Text, Zeitpunkt der letzten Aenderung, vorheriger Wert
 """
-import json, time, threading, collections
+import json, time, threading, collections, os, glob
+from urllib.parse import urlparse, parse_qs
+from datetime import datetime as _DT
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+try:
+    import kessel_abbrand as A
+except Exception:
+    A = None
+OUT_DIR = os.environ.get('OUT_DIR', '/data')
+_ab_cache = {'t': 0.0, 'data': None}
+_ab_lock = threading.Lock()
+
+# ---- Holz-Einwuerfe (Nutzereingabe, nur NAS-Datei - NICHT zum Kessel) fuer echten Wirkungsgrad ----
+# Heizwert atro (kWh/kg, wasserfrei) je Holzart - Quelle LfL Bayern/chemie.de: Laub ~5,0 / Nadel ~5,2.
+HOLZ_SORTEN = [
+    ('nadel', 'Nadelholz', 5.2),     # Fichte/Kiefer/Tanne/Laerche - pro kg nahezu gleich
+    ('laub', 'Laubholz', 5.0),       # Buche/Eiche/Esche/Ahorn - Dichteunterschied zaehlt nur je Volumen
+    ('gemischt', 'Gemischt', 5.1),
+]
+HOLZ_HU = {k: hu for k, _, hu in HOLZ_SORTEN}
+HOLZ_LABEL = {k: lab for k, lab, _ in HOLZ_SORTEN}
+VERDAMPFUNG = 0.68          # kWh je kg Wasser (Verdampfungswaerme) - Abzug ueber den Wassergehalt
+HOLZ_PFAD = os.path.join(OUT_DIR, 'holz_eintraege.json')
+_holz_lock = threading.Lock()
+
+
+def heizwert(sorte, feuchte_pct):
+    """Netto-Heizwert kWh/kg bei Wassergehalt feuchte_pct: Hu = atro*(1-w) - 0,68*w."""
+    atro = HOLZ_HU.get(sorte, 5.0)
+    w = max(0.0, min(0.6, (feuchte_pct or 0) / 100.0))
+    return atro * (1 - w) - VERDAMPFUNG * w
+
+
+def holz_laden():
+    try:
+        with open(HOLZ_PFAD, encoding='utf-8') as f:
+            d = json.load(f)
+        return d if isinstance(d, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def holz_speichern(liste):
+    tmp = HOLZ_PFAD + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(liste, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, HOLZ_PFAD)
+
+
+def holz_add(kg, sorte, feuchte, ts=None):
+    kg = round(max(0.1, min(500.0, float(kg))), 2)               # wirft ValueError bei Unsinn -> 400
+    feuchte = round(max(0.0, min(60.0, float(feuchte if feuchte is not None else 20))), 1)
+    if sorte not in HOLZ_HU:
+        sorte = HOLZ_SORTEN[0][0]
+    ts = float(ts) if ts else time.time()
+    e = {'id': '%d' % int(ts * 1000), 't': ts, 'kg': kg, 'sorte': sorte, 'feuchte': feuchte}
+    with _holz_lock:
+        liste = holz_laden()
+        liste.append(e)
+        holz_speichern(liste)
+    return e
+
+
+def holz_del(eid):
+    with _holz_lock:
+        liste = holz_laden()
+        neu = [e for e in liste if str(e.get('id')) != str(eid)]
+        if len(neu) != len(liste):
+            holz_speichern(neu)
+            return True
+    return False
+
+
+def holz_liste():
+    liste = sorted(holz_laden(), key=lambda e: e.get('t', 0), reverse=True)
+    return {'sorten': [{'key': k, 'label': lab, 'hu_atro': hu} for k, lab, hu in HOLZ_SORTEN],
+            'eintraege': [dict(e, sorte_label=HOLZ_LABEL.get(e['sorte'], e['sorte']),
+                               energie_kwh=round(e['kg'] * heizwert(e['sorte'], e['feuchte']), 1))
+                          for e in liste]}
+
+
+def _ts_iso(s):
+    return _DT.strptime(s, '%Y-%m-%d %H:%M:%S').timestamp()
+
+
+def _abbraende_cached():
+    """Abbrand-Auswertung aus den JSONL-Dateien, 5 min gecached; schreibt auch OUT_DIR/abbraende.json."""
+    if A is None:
+        return {'abbraende': [], 'tage': [], 'fehler': 'Modul kessel_abbrand nicht verfuegbar'}
+    with _ab_lock:
+        now = time.time()
+        if _ab_cache['data'] is not None and now - _ab_cache['t'] < 300:
+            return _ab_cache['data']
+        try:
+            pfade = sorted(glob.glob(os.path.join(OUT_DIR, 'kessel_*.jsonl')))
+            burns = A.auswerten(pfade)
+            data = {'abbraende': list(reversed(burns)), 'tage': list(reversed(A.tagesstatistik(burns)))}
+            try:
+                A.speichern(burns, os.path.join(OUT_DIR, 'abbraende.json'))
+            except OSError:
+                pass
+        except Exception as e:
+            data = {'abbraende': [], 'tage': [], 'fehler': str(e)}
+        _ab_cache.update(t=now, data=data)
+        return data
+
+
+def abbraende_daten():
+    """Abbrand-Daten + echter Wirkungsgrad aus den gewogenen Holz-Eintraegen (frisch, nicht gecached).
+    Wirkungsgrad = geladene Pufferenergie / Brennstoffenergie(gewogenes Holz); Holz je Abbrand nach Zeit zugeordnet."""
+    basis = _abbraende_cached()
+    if basis.get('fehler'):
+        return basis
+    eintraege = holz_laden()
+    burns = []
+    for b in basis.get('abbraende', []):
+        b = dict(b)
+        try:
+            start, ende = _ts_iso(b['start_iso']), _ts_iso(b['ende_iso'])
+        except Exception:
+            burns.append(b)
+            continue
+        rel = [e for e in eintraege if start - 3600 <= e.get('t', 0) <= ende + 600]  # Einwurf ab 1h vor Start
+        if rel:
+            ein = sum(e['kg'] * heizwert(e['sorte'], e['feuchte']) for e in rel)
+            b['holz_real_kg'] = round(sum(e['kg'] for e in rel), 1)
+            b['brennstoff_kwh'] = round(ein, 1)
+            b['wirkungsgrad_pct'] = round(b['energie_kwh'] / ein * 100) if ein > 0 else None
+            b['holz_sorten'] = ', '.join(sorted({HOLZ_LABEL.get(e['sorte'], e['sorte']) for e in rel}))
+        burns.append(b)
+    return {'abbraende': burns, 'tage': basis.get('tage', [])}
 
 # Kopfwerte (Name, Anzeige, Teiler, Einheit) - Temperaturen /10 bestaetigt, Rest roh
 KOPF = [
@@ -27,7 +156,7 @@ KOPF = [
     ('PRIAIRMANAGER.FANSPEEDPERCENT', 'Primärluft', 10, '%'),
     ('SECAIRMANAGER.FANSPEEDPERCENT', 'Sekundärluft', 10, '%'),
     ('HZS52101.TEMP3', 'Puffer oben', 10, '°C'),
-    ('HZS52101.TEMP4', 'Puffer Mitte', 10, '°C'),
+    ('HZS52101.TEMP4', 'Puffer unten', 10, '°C'),
     ('HZS52101.TEMP5', 'Rücklauf', 10, '°C'),
     ('EXCHANGERCLEANING1.TIMEREMAINING', 'Tauscher-Reinigung in', 'zeit', ''),
     ('EXCHANGERCLEANING1.WORKINGMODE', 'Tauscher-Reinigung', None, ''),
@@ -60,13 +189,64 @@ INTERESSANT = [
 DIAGRAMME = [
     ('temp', 'Temperaturen', '°C', [
         ('HZS52101.TEMP1', 'Kessel', 10), ('HZS52101.TEMP2', 'Abgas', 10),
-        ('HZS52101.TEMP3', 'Puffer oben', 10), ('HZS52101.TEMP4', 'Puffer Mitte', 10),
+        ('HZS52101.TEMP3', 'Puffer oben', 10), ('HZS52101.TEMP4', 'Puffer unten', 10),
         ('HZS52101.TEMP5', 'Rücklauf', 10)]),
     ('o2', 'Rest-O2', '%', [('LAMBDACONTROLLER1.SRESTO2', 'Ist', 1000), ('WOODBRICKBURNER1.O2SETVALUEVISU', 'Soll', 1000)]),
     ('luft', 'Luftklappen', '%', [('PRIAIRMANAGER.FANSPEEDPERCENT', 'Primär', 10), ('SECAIRMANAGER.FANSPEEDPERCENT', 'Sekundär', 10)]),
     ('saugzug', 'Saugzug', '%', [('EXHAUSTFANCONTROLLER1.FANSPEEDPERCENT', 'Saugzug', 10)]),
 ]
 DIAGRAMM_NAMEN = sorted({n for _, _, _, s in DIAGRAMME for n, _, _ in s})
+
+
+# ---- Kennzahlen (grobe Schaetzung aus den 2 Kessel-Fuehlern; genau spaeter ueber 5 Loxone-Fuehler) ----
+# Vorgaben Nutzer 2026-12-13: Vorlauf-Soll-Referenz 28 C, Puffer "voll" = 75 C, Abgas-Soll-Band 140..150 C
+# (Nutzer hat Soll-Abgas bewusst von ~170 auf ~145-150 gesenkt -> Band konfigurierbar, nicht fest auf 170).
+VORLAUF_REF = 28.0          # C, darunter gilt gespeicherte Waerme als nicht nutzbar
+PUFFER_VOLL = 75.0          # C, entspricht 100 % Ladezustand
+PUFFER_LITER = 3000         # 2x 1500 L in Reihe
+C_WASSER = 1.163            # Wh/(L*K)
+ABGAS_SOLL_MIN = 140.0      # Teillast
+ABGAS_SOLL_MAX = 150.0      # Volllast (aktuelle Nutzer-Konfiguration)
+
+
+def _clamp(x, lo=0.0, hi=100.0):
+    return max(lo, min(hi, x))
+
+
+def berechne_kennzahlen(werte):
+    """Liefert zusaetzliche berechnete Kacheln (Leistung %, Ladezustand %, gespeicherte Energie kWh)."""
+    def skal(name, div):
+        v = werte.get(name)
+        return None if v is None or v <= -3000 else v / div
+
+    tiles = []
+    abgas_soll = skal('WOODBRICKBURNER1.EXHAUSTTEMPSETVALUEVISU', 10)
+    holz = werte.get('WOODBRICKBURNER1.WOODBOILERMODE')
+    brennt = isinstance(holz, int) and holz in (1, 2, 3, 4, 5)   # Heizen..Ausbrennen
+    # Band bevorzugt aus den Firmware-Parametern (P_EXHAUSTTEMPMIN/MAX), sonst Konstanten.
+    amin = skal('WOODBRICKBURNER1.P_EXHAUSTTEMPMIN', 10)
+    amax = skal('WOODBRICKBURNER1.P_EXHAUSTTEMPMAX', 10)
+    amin = ABGAS_SOLL_MIN if amin is None else amin
+    amax = ABGAS_SOLL_MAX if amax is None or amax <= amin else amax
+    if abgas_soll is not None:
+        p = _clamp((abgas_soll - amin) / (amax - amin) * 100)
+        tiles.append({'name': '#LEISTUNG', 'label': 'Leistung (ca.)',
+                      'wert': round(p) if brennt else 0, 'roh': None, 'text': None,
+                      'einheit': '%', 'seit': None})
+
+    oben = skal('HZS52101.TEMP3', 10)      # Puffer 1 oben
+    unten = skal('HZS52101.TEMP4', 10)     # Puffer 2 unten (kaltes Reihen-Ende)
+    if oben is not None and unten is not None:
+        spanne = PUFFER_VOLL - VORLAUF_REF
+        n_oben = _clamp((oben - VORLAUF_REF) / spanne * 100) / 100
+        n_unten = _clamp((unten - VORLAUF_REF) / spanne * 100) / 100
+        ladung = (n_oben + n_unten) / 2                      # grobe 2-Punkt-Naeherung
+        e_max = PUFFER_LITER * C_WASSER * spanne / 1000.0    # kWh bei 100 %
+        tiles.append({'name': '#PUFFER_PROZENT', 'label': 'Puffer-Ladung (grob)',
+                      'wert': round(ladung * 100), 'roh': None, 'text': None, 'einheit': '%', 'seit': None})
+        tiles.append({'name': '#PUFFER_KWH', 'label': 'Gesp. Energie (grob)',
+                      'wert': round(ladung * e_max), 'roh': None, 'text': None, 'einheit': 'kWh', 'seit': None})
+    return tiles
 
 
 def skaliert(v, div):
@@ -128,6 +308,7 @@ class Stand:
                 v = self.werte.get(n)
                 kopf.append({'name': n, 'label': label, 'wert': skaliert(v, div), 'roh': v,
                              'text': self._text(n, v), 'einheit': unit, 'seit': self.aenderung.get(n)})
+            kopf.extend(berechne_kennzahlen(self.werte))
             inter = [{'name': n, 'wert': self.werte.get(n), 'text': self._text(n, self.werte.get(n)),
                       'seit': self.aenderung.get(n), 'vorher': self.vorher.get(n)}
                      for n in INTERESSANT if n in self.werte]
@@ -151,6 +332,72 @@ class Stand:
                     for n, v in sorted(self.werte.items())]
 
 
+def _ts_web(s):
+    return _DT.strptime(s, '%Y-%m-%dT%H:%M:%S').timestamp()
+
+
+def _verlauf_dateien(von):
+    """kessel_*.jsonl, die Daten ab 'von' (unix s) enthalten koennen - nach Dateidatum vorgefiltert."""
+    pfade = []
+    for p in sorted(glob.glob(os.path.join(OUT_DIR, 'kessel_*.jsonl'))):
+        if von <= 0:
+            pfade.append(p)
+            continue
+        try:
+            tag_ende = _DT.strptime(os.path.basename(p)[7:17], '%Y-%m-%d').timestamp() + 86400
+        except ValueError:
+            pfade.append(p)
+            continue
+        if tag_ende >= von:
+            pfade.append(p)
+    return pfade
+
+
+def verlauf_aus_dateien(von, bis, max_punkte=800):
+    """Verlauf der Diagrammwerte aus den JSONL-Dateien fuer [von,bis] (unix s), auf max_punkte verdichtet.
+    Jede Tagesdatei beginnt mit einem Voll-Stand, daher genuegt die Datei ab 'von' fuer korrekte Werte."""
+    idx = {n: i for i, n in enumerate(DIAGRAMM_NAMEN)}
+    cur = [None] * len(DIAGRAMM_NAMEN)
+    roh = []
+    for p in _verlauf_dateien(von):
+        try:
+            f = open(p, encoding='utf-8')
+        except OSError:
+            continue
+        with f:
+            for zeile in f:
+                try:
+                    o = json.loads(zeile)
+                except ValueError:
+                    continue
+                if o.get('art') not in ('voll', 'delta'):
+                    continue
+                w = o.get('werte', {})
+                for n in DIAGRAMM_NAMEN:
+                    if n in w:
+                        cur[idx[n]] = w[n]
+                try:
+                    ts = _ts_web(o['t'])
+                except Exception:
+                    continue
+                if ts < von:
+                    continue
+                if ts > bis:
+                    break
+                roh.append((ts, list(cur)))
+    if len(roh) > max_punkte and bis > von:        # auf <= max_punkte verdichten (letzter Wert je Zeit-Eimer)
+        schritt = (bis - von) / max_punkte
+        eimer = {}
+        for ts, vals in roh:
+            eimer[int((ts - von) / schritt)] = (ts, vals)
+        roh = [eimer[k] for k in sorted(eimer)]
+    out = {'t': [r[0] for r in roh], 'diagramme': []}
+    for did, titel, unit, serien in DIAGRAMME:
+        out['diagramme'].append({'id': did, 'titel': titel, 'einheit': unit, 'serien': [
+            {'label': lab, 'werte': [skaliert(r[1][idx[n]], div) for r in roh]} for n, lab, div in serien]})
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     stand = None
 
@@ -171,12 +418,38 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if p in ('/', '/index.html'):
                 return self._send(200, SEITE, 'text/html; charset=utf-8')
-            f = {'/api/stand': self.stand.stand, '/api/verlauf': self.stand.verlauf_json,
-                 '/api/alle': self.stand.alle}.get(p)
+            if p == '/api/verlauf':
+                q = parse_qs(urlparse(self.path).query)
+                von, bis = q.get('von'), q.get('bis')
+                daten = (verlauf_aus_dateien(float(von[0]), float(bis[0])) if von and bis
+                         else self.stand.verlauf_json())      # ohne von/bis: Live-Ringpuffer (~26 h)
+                return self._send(200, json.dumps(daten, ensure_ascii=False, separators=(',', ':')),
+                                  'application/json; charset=utf-8')
+            f = {'/api/stand': self.stand.stand, '/api/holz': holz_liste,
+                 '/api/alle': self.stand.alle, '/api/abbraende': abbraende_daten}.get(p)
             if f:
                 return self._send(200, json.dumps(f(), ensure_ascii=False, separators=(',', ':')),
                                   'application/json; charset=utf-8')
             self._send(404, 'nicht gefunden', 'text/plain; charset=utf-8')
+        except Exception as e:
+            self._send(500, str(e), 'text/plain; charset=utf-8')
+
+    def do_POST(self):
+        """Nur Nutzereingaben in NAS-Dateien (Holz-Einwuerfe) - schreibt NIE zum Kessel."""
+        p = self.path.split('?')[0]
+        try:
+            ln = int(self.headers.get('Content-Length', 0) or 0)
+            if ln > 10000:
+                return self._send(413, 'zu gross', 'text/plain; charset=utf-8')
+            daten = json.loads(self.rfile.read(ln).decode('utf-8')) if ln else {}
+            if p == '/api/holz':
+                e = holz_add(daten.get('kg'), daten.get('sorte'), daten.get('feuchte'), daten.get('t'))
+                return self._send(200, json.dumps({'ok': True, 'eintrag': e}), 'application/json; charset=utf-8')
+            if p == '/api/holz/del':
+                return self._send(200, json.dumps({'ok': holz_del(daten.get('id'))}), 'application/json; charset=utf-8')
+            self._send(404, 'nicht gefunden', 'text/plain; charset=utf-8')
+        except (ValueError, TypeError) as e:
+            self._send(400, 'ungueltige Eingabe: ' + str(e), 'text/plain; charset=utf-8')
         except Exception as e:
             self._send(500, str(e), 'text/plain; charset=utf-8')
 
@@ -234,8 +507,13 @@ select{padding:4px;border:1px solid var(--line);border-radius:6px;background:var
 
 <div class="card charts">
  <div><div class="row"><h2 style="margin:0">Verlauf</h2>
-  <label class="sub">Zeitraum <select id="span"><option value="3600">1 h</option><option value="10800" selected>3 h</option>
-  <option value="21600">6 h</option><option value="43200">12 h</option><option value="0">alles</option></select></label></div>
+  <label class="sub">Zeitraum <select id="span">
+   <option value="3600">1 Std</option><option value="10800" selected>3 Std</option>
+   <option value="21600">6 Std</option><option value="43200">12 Std</option><option value="86400">24 Std</option>
+   <option value="259200">3 Tage</option><option value="604800">7 Tage</option><option value="2592000">30 Tage</option>
+   <option value="all">alles</option><option value="custom">benutzerdefiniert …</option></select></label>
+  <label class="sub" id="cust" style="display:none">von <input type="datetime-local" id="von"> bis <input type="datetime-local" id="bis">
+   <button type="button" id="go">anzeigen</button></label></div>
   <div class="chart" id="c-temp"></div></div>
  <div class="klein"><div class="chart" id="c-o2"></div><div class="chart" id="c-saugzug"></div><div class="chart" id="c-luft"></div></div>
 </div>
@@ -243,6 +521,27 @@ select{padding:4px;border:1px solid var(--line);border-radius:6px;background:var
 <div class="card"><h2>Weitere Variablen (Rohwerte)</h2>
  <div class="scroll" style="max-height:none"><table><thead><tr><th>Variable</th><th class="num">Wert</th><th>Text</th><th class="num">vorher</th><th>geändert</th></tr></thead>
  <tbody id="inter"></tbody></table></div></div>
+
+<div class="card"><h2>Holz-Einwurf wiegen (für echten Wirkungsgrad)</h2>
+ <div class="sub">Holz vor dem Einlegen wiegen und hier eintragen. Daraus wird je Abbrand η = geladene Pufferenergie ÷ Brennstoffenergie berechnet. Speichert nur auf der NAS – nichts am Kessel.</div>
+ <div class="row" style="margin-top:8px">
+  <label class="sub">Gewicht <input type="number" id="h-kg" min="0.1" step="0.1" style="width:90px"> kg</label>
+  <label class="sub">Holzart <select id="h-sorte"></select></label>
+  <label class="sub" title="lufttrocken 2+ Jahre ~15–20 %, 1 Jahr ~25–30 %, frisch geschlagen ~50 %">Wassergehalt <input type="number" id="h-feuchte" min="0" max="60" step="1" value="20" style="width:60px"> %</label>
+  <label class="sub">Zeit <input type="datetime-local" id="h-zeit"></label>
+  <button type="button" id="h-add">Holz eintragen</button>
+  <span class="sub" id="h-msg"></span></div>
+ <div class="sub" id="h-eff" style="margin-top:6px"></div>
+ <div class="scroll" style="max-height:220px;margin-top:8px"><table><thead><tr><th>Zeit</th><th class="num">kg</th><th>Holzart</th><th class="num">Wasser</th><th class="num">Energie</th><th></th></tr></thead>
+ <tbody id="h-liste"></tbody></table></div></div>
+
+<div class="card"><h2>Abbrände</h2>
+ <div class="sub" id="ab-info">lade …</div>
+ <div class="scroll" style="max-height:none"><table><thead><tr><th>Start</th><th class="num">Dauer</th><th class="num">Energie</th><th class="num">Holz ca.</th><th class="num">Holz gew.</th><th class="num">η (echt)</th><th class="num">Abgas max</th><th class="num">O2 Ø-Abw.</th><th class="num">O2&gt;10 %</th><th class="num">Puffer o/u</th><th class="num">Durchlad.</th><th class="num">Nachl.</th><th class="num">Reinig.</th></tr></thead>
+ <tbody id="ab-liste"></tbody></table></div>
+ <h2 style="margin-top:14px">Tagesstatistik</h2>
+ <div class="scroll" style="max-height:none"><table><thead><tr><th>Tag</th><th class="num">Abbrände</th><th class="num">Energie</th><th class="num">Holz ca.</th><th class="num">Brenndauer</th></tr></thead>
+ <tbody id="ab-tage"></tbody></table></div></div>
 
 <div class="card"><h2>Alle Variablen</h2>
  <div class="row"><input type="search" id="filter" placeholder="Filter, z. B. Burner, Fan, Door …">
@@ -296,7 +595,8 @@ function chart(el,dg,t,gross){
  const t0=t[0],t1=t[t.length-1],X=x=>m.l+(x-t0)/(t1-t0||1)*iw,Y=y=>m.t+(hi-y)/(hi-lo)*ih;
  const step=nice((hi-lo)/4);let g='';
  for(let y=Math.ceil(lo/step)*step;y<=hi;y+=step)g+=`<line x1="${m.l}" x2="${W-m.r}" y1="${Y(y)}" y2="${Y(y)}" stroke="var(--grid)"/><text x="${m.l-6}" y="${Y(y)+4}" text-anchor="end" font-size="11" fill="var(--text-secondary)">${+y.toFixed(1)}</text>`;
- const nT=gross?6:3;for(let i=0;i<=nT;i++){const x=t0+(t1-t0)*i/nT;g+=`<text x="${X(x)}" y="${H-6}" text-anchor="${i==0?'start':i==nT?'end':'middle'}" font-size="11" fill="var(--text-secondary)">${new Date(x*1000).toLocaleTimeString('de-DE',t1-t0<900?{}:{hour:'2-digit',minute:'2-digit'})}</text>`}
+ const sp=t1-t0,fx=x=>{const D=new Date(x*1000);return sp>=172800?D.toLocaleString('de-DE',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):sp<900?D.toLocaleTimeString('de-DE'):D.toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'})};
+ const nT=gross?(sp>=172800?4:6):3;for(let i=0;i<=nT;i++){const x=t0+(t1-t0)*i/nT;g+=`<text x="${X(x)}" y="${H-6}" text-anchor="${i==0?'start':i==nT?'end':'middle'}" font-size="11" fill="var(--text-secondary)">${fx(x)}</text>`}
  let p='';dg.serien.forEach((s,i)=>{let d='',pen=false;s.werte.forEach((v,j)=>{if(v==null){pen=false;return}d+=(pen?'L':'M')+X(t[j]).toFixed(1)+','+Y(v).toFixed(1);pen=true});
   p+=`<path d="${d}" fill="none" stroke="${COL[i]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`});
  el.innerHTML=html+`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(dg.titel)}">${g}${p}<line class="xh" y1="${m.t}" y2="${m.t+ih}" stroke="var(--text-secondary)" stroke-dasharray="3 3" visibility="hidden"/><g class="mk"></g><rect x="${m.l}" y="${m.t}" width="${iw}" height="${ih}" fill="transparent"/></svg><div class="tip"></div>`;
@@ -305,20 +605,79 @@ function chart(el,dg,t,gross){
   const tt=t0+(sx-m.l)/iw*(t1-t0);let j=0,b=1e18;t.forEach((v,k)=>{const dd=Math.abs(v-tt);if(dd<b){b=dd;j=k}});
   const x=X(t[j]);xh.setAttribute('x1',x);xh.setAttribute('x2',x);xh.setAttribute('visibility','visible');
   mk.innerHTML=dg.serien.map((s,i)=>s.werte[j]==null?'':`<circle cx="${x}" cy="${Y(s.werte[j])}" r="4" fill="${COL[i]}" stroke="var(--surface-1)" stroke-width="2"/>`).join('');
-  tip.innerHTML=`<b>${fmtT(t[j])}</b><br>`+dg.serien.map((s,i)=>`<i style="background:${COL[i]}"></i>${esc(s.label)}: ${fmtN(s.werte[j])}${dg.einheit?' '+dg.einheit:''}`).join('<br>');
+  tip.innerHTML=`<b>${fx(t[j])}</b><br>`+dg.serien.map((s,i)=>`<i style="background:${COL[i]}"></i>${esc(s.label)}: ${fmtN(s.werte[j])}${dg.einheit?' '+dg.einheit:''}`).join('<br>');
   tip.style.display='block';const px=(x/W)*r.width,left=px+12+tip.offsetWidth>r.width?px-tip.offsetWidth-12:px+12;tip.style.left=left+'px';tip.style.top='30px'};
  svg.onpointerleave=()=>{xh.setAttribute('visibility','hidden');mk.innerHTML='';tip.style.display='none'};
 }
 function nice(x){const p=Math.pow(10,Math.floor(Math.log10(x))),f=x/p;return (f<=1?1:f<=2?2:f<=5?5:10)*p}
 
+let langModus=false;
+const jetztS=()=>jetzt||Math.floor(Date.now()/1000);
 async function verlauf(){
- const d=await (await fetch('api/verlauf')).json();const span=+$('span').value;
- let i0=0;if(span&&d.t.length){const g=d.t[d.t.length-1]-span;while(i0<d.t.length&&d.t[i0]<g)i0++}
+ const sel=$('span').value;let url='api/verlauf',slice=0;langModus=false;
+ if(sel==='custom'){                       // freie Wahl ueber von/bis
+  const v=Date.parse($('von').value)/1000,b=Date.parse($('bis').value)/1000;
+  if(!(v>0)||!(b>0)||b<=v){return}
+  url='api/verlauf?von='+Math.floor(v)+'&bis='+Math.ceil(b);langModus=true;
+ }else if(sel==='all'){url='api/verlauf?von=0&bis='+jetztS();langModus=true;}
+ else{const span=+sel;if(span>93600){const bis=jetztS();url='api/verlauf?von='+(bis-span)+'&bis='+bis;langModus=true;}else{slice=span;}}
+ const d=await (await fetch(url)).json();   // langModus: aus den JSONL-Dateien (bis 800 Punkte), sonst Live-Ringpuffer
+ let i0=0;if(slice&&d.t.length){const g=d.t[d.t.length-1]-slice;while(i0<d.t.length&&d.t[i0]<g)i0++}
  const t=d.t.slice(i0);
  d.diagramme.forEach(dg=>{dg.serien.forEach(s=>s.werte=s.werte.slice(i0));chart($('c-'+dg.id),dg,t,dg.id==='temp')});
 }
-async function zyklus(){try{await stand();await alle();if(datenZeit!==gezeichnet){gezeichnet=datenZeit;await verlauf()}}catch(e){$('st').textContent='Seite: '+e;$('dot').style.background='var(--bad)'}}
-$('filter').oninput=alle;$('nur').onchange=alle;$('span').onchange=verlauf;
+async function abbraende(){
+ try{const d=await (await fetch('api/abbraende')).json();
+  $('ab-liste').innerHTML=(d.abbraende||[]).map(b=>`<tr><td>${esc(b.start_iso)}${b.laufend?' <span class="sub">(läuft)</span>':''}</td>
+   <td class="num">${b.dauer_h} h</td><td class="num">${fmtN(b.energie_kwh)} kWh</td><td class="num">${fmtN(b.holz_kg)} kg</td>
+   <td class="num">${b.holz_real_kg==null?'–':fmtN(b.holz_real_kg)+' kg'}</td>
+   <td class="num">${b.wirkungsgrad_pct==null?'–':'<b>'+b.wirkungsgrad_pct+' %</b>'}</td>
+   <td class="num">${fmtN(b.abgas_max)}</td>
+   <td class="num">${b.o2_abw_avg==null?'–':(b.o2_abw_avg>0?'+':'')+fmtN(b.o2_abw_avg)+' %'}</td>
+   <td class="num">${b.o2_hoch_pct==null?'–':b.o2_hoch_pct+' %'}</td>
+   <td class="num">${fmtN(b.poben_max)}/${fmtN(b.punten_max)}</td>
+   <td class="num">${b.durchladung_pct==null?'–':b.durchladung_pct+' %'}</td>
+   <td class="num">${b.nachlegen}</td><td class="num">${b.reinigungen}</td></tr>`).join('')||'<tr><td colspan="13" class="sub">noch keine Abbrände aufgezeichnet</td></tr>';
+  $('ab-tage').innerHTML=(d.tage||[]).map(t=>`<tr><td>${esc(t.tag)}</td><td class="num">${t.abbraende}</td>
+   <td class="num">${fmtN(t.energie_kwh)} kWh</td><td class="num">${fmtN(t.holz_kg)} kg</td><td class="num">${t.dauer_h} h</td></tr>`).join('');
+  $('ab-info').textContent=d.fehler?('Hinweis: '+d.fehler):'Energie = Ladomat-Durchfluss × Spreizung (Stufe 1 ~560 L/h), Holz: Nadelholz ~20 %, η 85 %; O2 Ø-Abw = mittl. Abweichung vom O2-Soll im Brennbetrieb (höher = mehr Luftüberschuss); Durchlad = wie weit der untere Pufferfühler den nutzbaren Hub (28→75 °C) erreichte; Nachl entprellt (Tür ≥60 s, erst ab 6 h Brenndauer, Abstand ≥1 h)';
+ }catch(e){$('ab-info').textContent='Abbrände: '+e}
+}
+let huAtro={};
+const huEff=(sorte,feuchte)=>{const a=huAtro[sorte]||5.0,w=Math.max(0,Math.min(0.6,(feuchte||0)/100));return a*(1-w)-0.68*w};
+function updateEff(){const s=$('h-sorte').value,f=parseFloat($('h-feuchte').value),kg=parseFloat($('h-kg').value),hu=huEff(s,f);
+ let t=`Heizwert bei ${isNaN(f)?'?':f} % Wasser: ~${hu.toFixed(2).replace('.',',')} kWh/kg (atro ${(huAtro[s]||'').toString().replace('.',',')})`;
+ if(kg>0)t+=` · ${String(kg).replace('.',',')} kg = ${(kg*hu).toFixed(1).replace('.',',')} kWh Brennstoffenergie`;
+ $('h-eff').textContent=t;}
+async function holzLaden(){
+ try{const d=await (await fetch('api/holz')).json();const sel=$('h-sorte');
+  huAtro={};(d.sorten||[]).forEach(s=>huAtro[s.key]=s.hu_atro);
+  if(!sel.options.length){sel.innerHTML=(d.sorten||[]).map(s=>`<option value="${esc(s.key)}">${esc(s.label)}</option>`).join('');if([...sel.options].some(o=>o.value==='nadel'))sel.value='nadel';}
+  updateEff();
+  $('h-liste').innerHTML=(d.eintraege||[]).map(e=>`<tr><td>${new Date(e.t*1000).toLocaleString('de-DE')}</td>
+   <td class="num">${fmtN(e.kg)}</td><td>${esc(e.sorte_label)}</td><td class="num">${fmtN(e.feuchte)} %</td>
+   <td class="num">${fmtN(e.energie_kwh)} kWh</td>
+   <td class="num"><button type="button" class="h-del" data-id="${esc(e.id)}">löschen</button></td></tr>`).join('')||'<tr><td colspan="6" class="sub">noch keine Einträge</td></tr>';
+  document.querySelectorAll('.h-del').forEach(b=>b.onclick=async()=>{await fetch('api/holz/del',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:b.dataset.id})});await holzLaden();await abbraende();});
+ }catch(e){$('h-msg').textContent='Holz: '+e}
+}
+async function holzEintragen(){
+ const kg=parseFloat($('h-kg').value);if(!(kg>0)){$('h-msg').textContent='Bitte Gewicht eingeben';return}
+ const body={kg:kg,sorte:$('h-sorte').value,feuchte:parseFloat($('h-feuchte').value)};
+ const z=$('h-zeit').value;if(z)body.t=Date.parse(z)/1000;
+ const r=await fetch('api/holz',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+ if(r.ok){$('h-msg').textContent='gespeichert';$('h-kg').value='';await holzLaden();await abbraende()}else{$('h-msg').textContent='Fehler: '+await r.text()}
+}
+async function zyklus(){try{await stand();await alle();if(!langModus&&datenZeit!==gezeichnet){gezeichnet=datenZeit;await verlauf()}}catch(e){$('st').textContent='Seite: '+e;$('dot').style.background='var(--bad)'}}
+$('filter').oninput=alle;$('nur').onchange=alle;
+const padL=x=>String(x).padStart(2,'0'),dtLocal=x=>x.getFullYear()+'-'+padL(x.getMonth()+1)+'-'+padL(x.getDate())+'T'+padL(x.getHours())+':'+padL(x.getMinutes());
+$('span').onchange=()=>{const c=$('span').value==='custom';$('cust').style.display=c?'':'none';
+ if(c){if(!$('bis').value){const n=new Date();$('bis').value=dtLocal(n);$('von').value=dtLocal(new Date(n-864e5))}}else verlauf()};
+$('go').onclick=verlauf;
+$('h-add').onclick=holzEintragen;$('h-zeit').value=dtLocal(new Date());
+['h-kg','h-sorte','h-feuchte'].forEach(id=>$(id).addEventListener('input',updateEff));
 zyklus();setInterval(zyklus,5000);
+abbraende();setInterval(abbraende,300000);
+holzLaden();
 </script></body></html>
 '''
